@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 const upstream = process.env.RC_OMP_SOURCE;
 if (!upstream) throw Error("RC_OMP_SOURCE must name the pinned patched source tree");
+const compat = JSON.parse(readFileSync(join(process.cwd(), "src/data/templates/omp.compatibility.json"), "utf8"));
 const { EditTool } = await import(join(upstream, "packages/coding-agent/src/edit/index.ts"));
 const { Settings } = await import(join(upstream, "packages/coding-agent/src/config/settings.ts"));
 test("real EditTool requests whole batch before any write and publishes failure result", async () => {
@@ -246,17 +247,20 @@ test("normal CLI probe discovers installed guard without invoking a model", asyn
  const profile = join(cwd, "profile"); mkdirSync(profile);
  try {
   const installed = spawnSync(join(process.cwd(), ".venv/bin/python"), ["-c",
-    "import sys; from pathlib import Path; from src._init import InitResult; from src._omp_install import install_omp; p=Path(sys.argv[1]); m=p/'.reasoning-core/install.manifest'; m.parent.mkdir(); m.touch(); install_omp(p,m,{'RC_PYTHON':sys.executable,'RC_REPO':sys.argv[2]},InitResult(p))", cwd, process.cwd()], { encoding: "utf8" });
+    "import sys; from pathlib import Path; from src._init import InitResult; from src._omp_install import install_omp; p=Path(sys.argv[1]); m=p/'.reasoning-core/install.manifest'; m.parent.mkdir(); m.touch(); install_omp(p,m,{'RC_PYTHON':sys.executable,'RC_REPO':sys.argv[2]},InitResult(p),strict=True)", cwd, process.cwd()], { encoding: "utf8" });
   expect(installed.status).toBe(0);
+  const probeEnv = { ...process.env };
+  delete probeEnv.RC_ALLOW_GUARD_EDIT;
+  delete probeEnv.RC_LANG_OVERRIDE;
   const probe = spawnSync(process.execPath, [join(upstream, "packages/coding-agent/src/cli.ts"), "--rc-native-probe"], {
     cwd, input: JSON.stringify({ project_dir: cwd, qualify: true }), encoding: "utf8", timeout: 40000,
-    env: { ...process.env, PI_CODING_AGENT_DIR: profile, OMP_PROFILE: "qualification" },
+    env: { ...probeEnv, PI_CODING_AGENT_DIR: profile, OMP_PROFILE: "qualification" },
   });
   expect(probe.status).toBe(0);
   const result = JSON.parse(probe.stdout);
   expect(result.loaded).toBe(true);
   expect(result.native_protocol).toBe(1);
-  expect(result.version).toBe("18.8.8");
+  expect(result.version).toBe(compat.upstream_version);
   expect(result.model_invoked).toBe(false);
   expect(result.adapter_path).toBe(join(realpathSync(cwd), ".omp/extensions/reasoning_core_gate.ts"));
   expect(result.native_sha256).toMatch(/^[0-9a-f]{64}$/);
