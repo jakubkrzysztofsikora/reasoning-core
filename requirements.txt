@@ -5,7 +5,7 @@ setproctitle==1.3.7
 
 # --- HTTP & MCP ---
 fastapi>=0.110,<1.0
-uvicorn[standard]>=0.29,<1.0
+uvicorn[standard]>=0.54.0,<1.0
 httpx>=0.27,<1.0
 pydantic>=2.6,<3.0
 mcp[cli]>=1.0,<2.0
@@ -18,7 +18,7 @@ tree-sitter>=0.25,<0.27         # ABI v15 — matches modern per-language wheels
 tree-sitter-python>=0.23
 tree-sitter-javascript>=0.23
 tree-sitter-typescript>=0.23
-tree-sitter-c-sharp>=0.23
+tree-sitter-c-sharp>=0.23.5
 tree-sitter-sql>=0.3
 tree-sitter-markdown>=0.3
 tree-sitter-json>=0.23
@@ -58,7 +58,7 @@ psutil>=5.9
 # Only required if you explicitly select the GGUF backend.
 # Builds a C++ extension on install — first install is slow on macOS
 # without prebuilt wheels.
-llama-cpp-python>=0.2.90
+llama-cpp-python>=0.3.36
 
 # --- Rule engine: PyYAML is required (see src/hooks/_rule_engine.py).
 # The fallback _basic_yaml_parse is a security-review-flagged divergence
@@ -68,5 +68,5 @@ PyYAML>=6.0
 # --- Test harness ---
 pytest>=8.0,<9.0
 pytest-asyncio>=0.23
-pytest-timeout>=2.2
+pytest-timeout>=2.4.0
 watchfiles>=1.1,<2.0
