@@ -22,6 +22,8 @@ POLICY_FILES = (".omp/settings.json", ".omp/config.yml", ".omp/config.yaml",
 REQUIRED_EVIDENCE = (
     "allowed_write", "denied_unchanged", "receipt_verified",
     "child_guard_retained", "restrictions_verified",
+    "extension_bash_screened", "extension_write_roundtrip", "extension_subagent_recorded",
+    "extension_advisor_recorded",
 )
 _HASH = re.compile(r"[0-9a-f]{64}")
 
@@ -106,6 +108,7 @@ def qualification_binding(project: Path, runtime: dict) -> dict:
         "host_sha256": runtime.get("host_sha256"),
         "host_configuration_sha256": runtime.get("host_configuration_sha256"),
         "adapter_sha256": _sha(project / EXTENSION),
+        "plugin_gate_sha256": _sha(_plugin_path(project) / PLUGIN_GATE),
         "compatibility_sha256": _sha(project / COMPATIBILITY),
         "bridge_sha256": _sha(framework / "src/hooks/omp_bridge.py"),
         "contract_sha256": _sha(framework / "src/omp_contract.py"),
@@ -127,6 +130,78 @@ def _host_verified(runtime: dict, compatibility: dict) -> bool:
         return runtime.get("host_kind") == "source" and runtime.get("host_files") == expected and isinstance(runtime.get("host_sha256"), str) and _HASH.fullmatch(runtime["host_sha256"]) is not None
     except (OSError, ValueError):
         return False
+
+
+PLUGIN_PACKAGE = "reasoning-core"
+PLUGIN_GATE = "extensions/reasoning_core_gate.ts"
+
+
+def _plugin_expected_mode(project: Path) -> str:
+    requested = os.environ.get("RC_GATE", "").strip().lower()
+    if requested in ("off", "advisory", "enforce"):
+        return requested
+    return "advisory"
+
+
+def _plugin_path(project: Path) -> Path:
+    project_plugin = project / ".omp/plugins/node_modules" / PLUGIN_PACKAGE
+    return project_plugin if project_plugin.exists() or project_plugin.is_symlink() else (
+        Path.home() / ".omp/plugins/node_modules" / PLUGIN_PACKAGE
+    )
+
+
+def _plugin_installed(project: Path) -> tuple[bool, str]:
+    plugin = _plugin_path(project)
+    try:
+        gate = plugin / PLUGIN_GATE
+        pkg = json.loads((plugin / "package.json").read_text())
+        manifest = json.loads((plugin / "plugin.json").read_text())
+        entry = f"./{PLUGIN_GATE}"
+        installed = (
+            gate.is_file()
+            and pkg.get("name") == PLUGIN_PACKAGE
+            and entry in (pkg.get("omp") or {}).get("extensions", [])
+            and entry in manifest.get("extensions", [])
+            and manifest.get("integrity", {}).get(Path(PLUGIN_GATE).name) == _sha(gate)
+        )
+        return installed, ("plugin manifest entries and gate digest verified" if installed
+                           else "plugin manifest entries or gate digest mismatch")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False, "plugin assets unreadable"
+
+
+def _plugin_loaded(project: Path) -> tuple[bool, str]:
+    executable = shutil.which("omp")
+    if not executable:
+        return False, "omp executable unavailable"
+    logs = Path.home() / ".omp/logs"
+    try:
+        proc = subprocess.Popen([executable, "--print", "reasoning-core plugin load probe"], cwd=project,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as err:
+        return False, f"probe spawn failed: {err}"
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    matches = [p for p in logs.glob(f"omp.*.{proc.pid}.log")] if logs.is_dir() else []
+    for log in matches:
+        try:
+            for line in log.read_text(errors="replace").splitlines():
+                if "reasoning-core gate loaded" not in line:
+                    continue
+                record = json.loads(line)
+                if record.get("message") != "reasoning-core gate loaded":
+                    continue
+                mode = record.get("mode")
+                expected = _plugin_expected_mode(project)
+                if mode == expected:
+                    return True, f"session probe loaded the plugin gate (mode {mode})"
+                return False, f"gate loaded with mode {mode}, expected {expected}"
+        except (OSError, ValueError):
+            continue
+    return False, "session probe produced no gate load record"
 
 
 def check_omp(project: Path) -> list[dict]:
@@ -170,6 +245,11 @@ def check_omp(project: Path) -> list[dict]:
     append("omp_loaded", loaded, "actual host loaded the owned adapter and native protocol 1"
            if loaded else "executable unavailable, discovery disabled, wrong native build, or invalid host probe", "loaded")
 
+    plugin_installed, plugin_detail = _plugin_installed(project)
+    append("omp_plugin_installed", plugin_installed, plugin_detail, "installed")
+    plugin_loaded, plugin_loaded_detail = _plugin_loaded(project) if plugin_installed else (False, "plugin not installed")
+    append("omp_plugin_loaded", plugin_loaded, plugin_loaded_detail, "loaded")
+
     auth = _authentication_probe(project) if installed else None
     authenticated = False
     if isinstance(auth, dict) and auth.get("authenticated") is True:
@@ -185,7 +265,7 @@ def check_omp(project: Path) -> list[dict]:
            if authenticated else "authenticated scoring/import readiness not demonstrated", "authenticated")
 
     qualified = False
-    if installed and loaded and authenticated:
+    if installed and loaded and plugin_installed and plugin_loaded and authenticated:
         try:
             report = json.loads((project / ".reasoning-core/omp-qualification.json").read_text())
             qualified = (

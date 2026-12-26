@@ -181,11 +181,11 @@ returns a repaired patch when possible. Never raises.
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `RC_REASONER_BACKEND` | `mlx` | `mlx` (Apple) / `llama` / `remote` |
-| `RC_GEN_URL` | local mlx port | Override for hosted endpoint (e.g. Scaleway `https://api.scaleway.ai/v1/chat/completions`) |
+| `RC_REASONER_BACKEND` | _unset_ (= `nemotron`) | `nemotron` (default/unset/empty: external always-on nemotron server `:8088`, no local sidecar spawned) / `mlx` (Apple) / `llama` / `remote` / `off` |
+| `RC_GEN_URL` | `http://127.0.0.1:8088/v1/chat/completions` (nemotron) or local mlx port `:8766` | Override for hosted endpoint (e.g. Scaleway `https://api.scaleway.ai/v1/chat/completions`) |
 | `RC_GEN_API_KEY` | _unset_ | Bearer token for hosted endpoint; falls through to `SCALEWAY_API_KEY` |
 | `RC_GEN_ALLOWED_HOSTS` | _unset_ | CSV of non-loopback hosts the `Authorization` header may be sent to. Cross-origin redirects refused so the API key cannot leak via 30x to attacker-controlled hosts |
-| `RC_GEN_MODEL` | `mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit` | Model id sent in chat-completions body |
+| `RC_GEN_MODEL` | `nemotron-bolt` (nemotron) / `mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit` (mlx/llama) | Model id sent in chat-completions body |
 | `RC_GEN_BUDGET_MS` | `2500` | Generation budget per repair call (ms) |
 | `RC_GEN_FALLBACK_LOG` | _internal default_ | Path-allowlisted log destination for repair-head fallbacks |
 
@@ -336,6 +336,74 @@ flags to children.
 | `RC_HOST` | _auto_ | Force host identity (`claude` / `gemini` / `copilot` / `vibe`); auto-detected from `<HOST>_PROJECT_DIR` env |
 | `RC_PROJECT_DIR` | _auto_ | Override project root (takes precedence over `<HOST>_PROJECT_DIR`) |
 | `RC_SESSION_ID` | _auto_ | Stable per-launch session id; synthesised if unset and re-exported for child processes |
+
+### omp host integration
+
+omp (oh-my-pi) integrates through the plugin in `integrations/omp-plugin/`:
+a TS extension gates `tool_call`/`before_subagent_spawn`/session events and
+spawns the same Python bridge worker per event. Knob surface:
+
+- **Where knobs live**: omp's `config.yml` has no rc settings. Gate knobs come
+  from the environment or the plugin settings file (below); every other rc
+  knob is environment-only. Set them in the project `.envrc` /
+  `.envrc.local` or the session environment; the bridge worker inherits them
+  from the omp process.
+- **Gate mode and error policy** (`RC_GATE`, `RC_GATE_ON_ERROR`) — read by
+  the omp plugin, resolved `env > settings file > default`:
+  - `RC_GATE` = `off` | `advisory` (default) | `enforce`.
+  - `RC_GATE_ON_ERROR` = `open` (default) | `closed`. `open` means any
+    infrastructure failure allows the call and logs one warning: bridge down,
+    timeout, malformed reply, unresolved runtime, handler exception, or a
+    worker-side failure (audit append, screen crash, scoring sidecar). `closed`
+    blocks it — only use it when a missing gate decision must stop work. Policy
+    refusals from the worker block in both modes.
+  - Settings file `~/.omp/agent/reasoning-core-gate.json`
+    (`{"mode": "enforce", "onError": "open"}`), path overridable with
+    `RC_GATE_SETTINGS`. Written by the operator command below; a live env var
+    still wins at load.
+- **Operator command `/rc`** (inside an omp session): bare `/rc` prints mode,
+  on-error policy, setting source (`env`/`file`/`default`/`session`) and the
+  settings path. `/rc mode off|advisory|enforce` (aliases `enable`,
+  `disable`), `/rc on-error open|closed`, `/rc RC_GATE <mode>`,
+  `/rc RC_GATE=<mode>`, `/rc RC_GATE_ON_ERROR <open|closed>`, `/rc reset`,
+  `/rc help`. `mode`/`on-error` forms write the settings file; the `env`
+  forms do not. Changes apply immediately and persist to the settings file.
+  `/rc env` lists every `RC_*` variable in the session (secret-looking names
+  masked, `*` marks values `/rc` set); `/rc env RC_NAME value` and
+  `/rc unset RC_NAME` change or revert any of them **for the session only**
+  — no settings write — and are exported into the session's process
+  environment, so bash tools, subagents and nested processes inherit the
+  operator's decision. `/rc reset` restores every value the session inherited
+  at start.
+  There is no agent-facing skill for this: only the operator's slash command
+  changes gate state.
+- **omp-side knobs** (`~/.omp/agent/config.yml` or project `.omp/config.yml`):
+  `tools.approvalMode` (approval posture), `tools.approval.<tool>` (per-tool
+  approval), `tools.restrictedFolders` (fs sandbox), `ttsr.*` (subagent
+  trust), `advisor.*` (advisor model/roster), `mcp.enableProjectConfig`
+  (project MCP config). These control omp's own behavior; rc knobs are
+  separate and env-only.
+- **Agent-visible, read-only**: `rc status --host omp` — gate mode
+  (`off`/`advisory`/`enforce`, from `RC_GATE`), plugin install state, qualification
+  evidence count, effective `RC_*` values, today's audit and advisor-ledger
+  row counts. Deep verification: `rc doctor --host omp --project-dir . --json`.
+- **Operator-only mutations**: `rc bypass-next` (authenticated one-shot),
+  `rc enable-enforcement --hard` / `rc disable-enforcement`,
+  `rc init --host omp`. Agents never mutate enforcement state.
+- **Advisor cost ledger**: omp's `advisor_cost_changed` / `advisor_yielded`
+  session events append `omp:advisor` audit rows
+  (`signal_source=omp-advisor`). Observational only — advisor notes never
+  feed gate decisions; gates read deterministic checks and the rc audit log.
+- **Bridge budget**: `RC_OMP_BRIDGE_TIMEOUT_S` (default 30, clamp 1–120)
+  bounds each extension→bridge subprocess.
+- **Strict project adapter**: `RC_OMP_STRICT=1 rc init --host omp` also
+  installs `.omp/extensions/reasoning_core_gate.ts`, which blocks every omp
+  tool outside the qualified native precommit routes (eval, task, todo, web,
+  MCP devices included). Default `rc init` records only
+  `.reasoning-core/omp-runtime.json` and removes unchanged, RC-owned strict
+  adapter assets from earlier installs. Modified or unowned assets remain and
+  are reported. The global plugin then gates bash/write/edit.
+  `rc doctor --host omp` qualification requires the strict adapter.
 
 ## Neural-gate scoring flags (round-3 documentation pass)
 
